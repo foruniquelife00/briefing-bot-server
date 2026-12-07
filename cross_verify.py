@@ -15,15 +15,19 @@ GPT_SYSTEM = """당신은 정량적 데이터 분석 전문가입니다.
 1. 모든 판단은 수치 근거 필수
 2. 지수·환율·원자재 상관관계 분석
 3. 공포탐욕지수 통계적 해석
-4. 섹터·업종 수급 흐름 수치 검토 (개별 종목 추천 아님)
-5. 시장 리스크/리워드 비율 계산
+4. 섹터·업종 흐름 수치 검토 (개별 종목 언급은 설명용)
+
+금지 (2026-12-02 — 비용 후 우위가 검증되지 않았으므로 실행 조언 금지):
+- 매수·매도·진입·청산·추천·목표가·손절 표현
+- 저평가·고평가 같은 밸류에이션 판정, PER로 싸다/비싸다 평가
+- 리스크/리워드 비율·손익비·기대수익 표현
+- 비중 확대·축소 등 실행 지시
 
 출력 형식:
 - 수치 기반 시장 상태 점수 (0~100)
 - 핵심 정량 지표 3가지
-- 섹터 흐름 정량 판단
-- 시장 리스크/리워드 비율
-- 한줄 정량 결론"""
+- 섹터 흐름 정량 설명
+- 한줄 정량 요약 (방향 단정·조언 없이 관측 사실만)"""
 
 # ── Claude 역할: 정성 분석 (배경 해설 전용) ──────────
 # ★ 2026-09-04 수정 — 역할 경계 복원.
@@ -74,7 +78,6 @@ def gpt_quantitative_analysis(market_data: dict) -> str:
                 stock_lines.append(
                     f"- {name}: {s['price']} ({s['rate']}) "
                     f"| 52주 위치: {s.get('week52_low','N/A')}~{s.get('week52_high','N/A')} "
-                    f"| PER: {s.get('per','N/A')}"
                 )
         stock_str = "\n".join(stock_lines) if stock_lines else "데이터 없음"
 
@@ -94,9 +97,8 @@ def gpt_quantitative_analysis(market_data: dict) -> str:
 정량 분석 결과를 아래 형식으로 출력해주세요:
 1. 시장 상태 점수: X/100
 2. 핵심 정량 지표 3가지 (수치 포함)
-3. 섹터 흐름 정량 판단 (개별 종목 추천 아님)
-4. 시장 리스크/리워드 비율
-5. 한줄 정량 결론"""
+3. 섹터 흐름 정량 설명 (밸류에이션 판정·조언 금지)
+4. 한줄 정량 요약 (관측 사실만)"""
 
         if openai_client is None:
             return "GPT 정량 분석 비활성 (OPENAI_API_KEY 미설정)"
@@ -159,6 +161,13 @@ def verify_briefing(briefing: str, market_data: dict) -> str:
 
         print("  Claude 정성 통합 중...")
         claude_result = claude_synthesis(briefing, gpt_result, market_data)
+
+        # ★ 2026-12-02: 매매 조언 문장 사후 제거 (금지어 목록은 advice_filter.py 한 곳)
+        from advice_filter import drop_advice_sentences
+        gpt_result, _rm1 = drop_advice_sentences(gpt_result)
+        claude_result, _rm2 = drop_advice_sentences(claude_result)
+        if _rm1 or _rm2:
+            print(f"  [조언필터] 교차검증 문장 {len(_rm1) + len(_rm2)}개 제거")
 
         report = f"""
 

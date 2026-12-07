@@ -105,7 +105,9 @@ def analyze(market_data: dict) -> str:
     except:
         foreign_signal = ""
 
-    # 앙상블 신호 추가
+    # ★ 2026-12-02: 앙상블 신호(SOXL 등 레버리지 ETF 'HIGH' 표기)는 프롬프트에서 뺐다 —
+    #   매매 신호로 읽힌다. 계산·DB 저장(내부 기록)은 유지.
+    # 앙상블 신호 계산
     try:
         from ensemble_signal import calculate_ensemble, format_ensemble_report, save_ensemble_to_db
         top_stocks = list(market_data.get("top_candidates", {}).items())[:3]
@@ -125,9 +127,6 @@ def analyze(market_data: dict) -> str:
 
 ## 🌐 외국인 매매 신호
 {foreign_signal}
-
-## 🎯 앙상블 신호
-{ensemble_text}
 
 ## 📊 KRX 시장 강도 분석
 {krx_section}
@@ -199,6 +198,10 @@ def analyze(market_data: dict) -> str:
    ★ 2026-09-04 수정: 이전에는 "08:00"으로 안내했으나 시그널봇 실제 발송은 07:00이다
      (deploy/systemd/signal-morning.timer — OnCalendar=Mon-Fri 07:00 Asia/Seoul).
      두 봇의 역할 차이가 사용자에게 드러나도록 '배경 / 판단' 구분을 명시한다."""
+
+    from market_notice import build_market_notice
+    prompt += "\n\n[확정 거래일 안내 — 다른 문맥보다 우선]\n" + build_market_notice()
+    prompt += "\n휴장일의 과거 종가를 밤사이 새 상승/하락으로 표현하지 마세요. 제공된 시세의 기준일이 확인되지 않으면 확인 불가라고 쓰세요. 거래일 안내를 재작성하지 마세요. 발송기가 별도 표시합니다."
 
     message = client.messages.create(
         model=getattr(config, "CLAUDE_MODEL", "claude-sonnet-4-6"),

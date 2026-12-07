@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from watchlist import load_watchlist, STOCK_MAP
+from alert_quote_guard import validate_kr_quote
 # ★ requests / config 직접 import 제거 (2026-09-04)
 #   자체 requests.post로 텔레그램을 발송하던 코드가 버그의 원인이었다.
 #   발송은 sender.send_telegram(검증된 경로)에 위임한다 — check_alerts()에서 지연 import.
@@ -21,6 +22,27 @@ DEFAULT_THRESHOLD   = 5.0  # 기본 임계값 5% (이전 3%)
 # 변동성이 큰 날(예: 2026-07-28 KOSPI -10.84%)에는 감시 종목 대부분이 임계값을
 # 넘길 수 있고, 그때 개별 발송하면 메시지 폭탄이 된다.
 MAX_INDIVIDUAL_ALERTS = 5
+
+QUOTE_REJECT_LIMIT = 0.5   # 시세 거부 비율이 이보다 크면 '확인 불가'
+_UNRELIABLE_KEY = "__quote_unreliable_notice__"
+
+
+def _notify_unreliable_once(today: str, rejected: int, checked: int, sender=None) -> bool:
+    """시세 신뢰 불가 공지 — 하루 1회 (alert_log 에 날짜 기록, 발송 성공 후에만)."""
+    log = load_alert_log()
+    if log.get(_UNRELIABLE_KEY) == today:
+        return False
+    if sender is None:
+        from sender import send_telegram
+        sender = lambda m: send_telegram(m, kind="alert_unreliable")
+    ok = bool(sender(f"⚠️ 급등락 알림 확인 불가 ({today})\n"
+                     f"감시 종목 {checked}개 중 {rejected}개 시세가 지연·불일치로 거부됐습니다.\n"
+                     "오늘 급등락 알림이 빠질 수 있습니다. (가격 사실 통보 기능의 상태 안내)"))
+    if ok:
+        log[_UNRELIABLE_KEY] = today
+        save_alert_log(log)
+    return ok
+
 
 def load_alert_log() -> dict:
     if os.path.exists(ALERT_LOG_FILE):
@@ -86,20 +108,9 @@ def get_alert_settings_text() -> str:
     return "\n".join(lines)
 
 def is_market_hours() -> bool:
-    """KST 09:00~15:30 장 시간 체크"""
-    kst     = datetime.now(timezone(timedelta(hours=9)))
-    weekday = kst.weekday()
-    if weekday >= 5:
-        return False
-    hour   = kst.hour
-    minute = kst.minute
-    if hour < 9:
-        return False
-    if hour > 15:
-        return False
-    if hour == 15 and minute > 30:
-        return False
-    return True
+    from market_calendar import is_open_now
+    return is_open_now()
+
 
 def already_alerted(name: str, today: str) -> bool:
     log = load_alert_log()
@@ -144,12 +155,14 @@ def check_alerts():
         print(f"  [티커검증] 생략(알림은 계속): {e}")
         unreliable = set()
 
+    checked, rejected = 0, 0   # ★ 2026-12-02: 시세 거부 비율 집계
     for name in watchlist:
         ticker = STOCK_MAP.get(name)
         if not ticker:
             continue
         if already_alerted(name, today):
             continue
+        checked += 1
         if ticker in unreliable:
             print(f"  [급등락] {name}({ticker}) 티커 검증 실패 — 발송 생략")
             continue
@@ -162,8 +175,12 @@ def check_alerts():
             info   = t.fast_info
             price  = info.last_price
             prev   = info.regular_market_previous_close
-            rate   = (price - prev) / prev * 100
             is_kr  = ticker.endswith(".KS") or ticker.endswith(".KQ")
+            quote_at = None
+            if is_kr:
+                # Missing timestamps and provider failures must not reuse an old quote.
+                quote_at = validate_kr_quote(ticker, t.get_history_metadata(), price, prev)
+            rate   = (price - prev) / prev * 100
 
             # ★ 2026-09-10 사고 방어 — 국내주식 가격제한폭은 ±30% 다.
             #   그보다 큰 값은 시장 움직임이 아니라 **데이터 오류**다.
@@ -199,18 +216,32 @@ def check_alerts():
                 f"  현재가: {fmt(price)}\n"
                 f"  등락:   {rate:+.2f}% (임계값 ±{threshold}%){extra}\n"
                 f"  기준가: {fmt(prev)}\n"
+                + (f"  시세 기준: {quote_at:%Y-%m-%d %H:%M:%S} KST\n" if quote_at else "") +
                 f"━━━━━━━━━━━━━━━━━━━━━\n"
                 f"※ 가격 변동 사실 통보입니다. 매매 판단이 아닙니다."
             )
             # 세 번째 항목은 요약용 한 줄 (건수 초과 시 묶음 발송에 사용)
-            alerts.append((name, msg, f"{arrow} {name} {rate:+.2f}%  {fmt(price)}"))
+            stamp = f" · {quote_at:%Y-%m-%d %H:%M:%S} KST" if quote_at else ""
+            alerts.append((name, msg, f"{arrow} {name} {rate:+.2f}%  {fmt(price)}{stamp}"))
 
         except Exception as e:
+            rejected += 1
             print(f"{name} 오류: {e}")
+
+    # ★ 2026-12-02: 시세 대부분이 거부(stale_intraday_quote 등)된 스캔을 '급등락 없음'으로
+    #   기록하지 않는다 — 큰 장에서 알림이 조용히 빠질 수 있다. 50% 초과면 '확인 불가'로 남기고
+    #   장중 하루 1회만 짧게 알린다.
+    if checked and rejected / checked > QUOTE_REJECT_LIMIT:
+        print(f"급등락 확인 불가 — 시세 거부 {rejected}/{checked}")
+        notified = _notify_unreliable_once(today, rejected, checked)
+        if not alerts:
+            return {"attempted": 0, "sent": 0, "failed": 0, "errors": [],
+                    "status": "확인 불가", "rejected": rejected, "checked": checked,
+                    "notified": notified}
 
     if not alerts:
         print(f"급등락 없음 ({len(watchlist)}개 스캔)")
-        return {"attempted": 0, "sent": 0, "failed": 0, "errors": []}
+        return {"attempted": 0, "sent": 0, "failed": 0, "errors": [], "status": "급등락 없음"}
 
     # ── 정보 난무 방지: 건수가 많으면 개별 발송 대신 요약 1건 (2026-09-04) ──
     if len(alerts) > MAX_INDIVIDUAL_ALERTS:
@@ -247,7 +278,7 @@ def dispatch_alerts(alerts: list, today: str, sender=None) -> dict:
     """
     if sender is None:
         from sender import send_telegram   # 헤더·4096자 분할·상태확인 포함
-        sender = send_telegram
+        sender = lambda m: send_telegram(m, kind="alert")
 
     sent = failed = 0
     errors = []

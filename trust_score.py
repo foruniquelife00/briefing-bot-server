@@ -28,19 +28,40 @@ def calc_profit_factor(returns: list) -> float:
 
 def calc_max_drawdown(returns: list) -> float:
     """최대 낙폭(MDD) 계산"""
+    # ★ 2026-12-02: 수익률을 단순 합산해 낙폭을 재던 방식은 100%를 넘는 값(222~267%)을
+    #   매일 냈다. 복리 자산곡선(1+r 연쇄)의 고점 대비 하락률로 고친다 → 0~100% 범위.
     if not returns:
         return 0.0
-    peak     = 0
-    max_dd   = 0
-    cumulative = 0
+    equity, peak, max_dd = 1.0, 1.0, 0.0
     for r in returns:
-        cumulative += r
-        if cumulative > peak:
-            peak = cumulative
-        dd = peak - cumulative
-        if dd > max_dd:
-            max_dd = dd
+        equity *= (1 + max(r, -1.0))
+        peak = max(peak, equity)
+        if peak > 0:
+            max_dd = max(max_dd, 1 - equity / peak)
     return round(max_dd * 100, 2)
+
+
+MIN_SAMPLE = 30          # ★ 2026-12-02: 이보다 적으면 성과 지표를 표시하지 않는다
+MAX_SAMPLE_AGE_DAYS = 30 # 최근 기록이 이보다 오래되면 표시하지 않는다
+
+
+def sample_info() -> dict:
+    """추천 기록 표본 크기·최근 기록일·표시 가능 여부."""
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        n, last = conn.execute("SELECT COUNT(*), MAX(date) FROM recommendations").fetchone()
+        conn.close()
+    except Exception:
+        n, last = 0, None
+    age = None
+    if last:
+        try:
+            age = (datetime.now(timezone(timedelta(hours=9))).date()
+                   - datetime.fromisoformat(str(last)[:10]).date()).days
+        except ValueError:
+            age = None
+    ok = bool(n and n >= MIN_SAMPLE and age is not None and age <= MAX_SAMPLE_AGE_DAYS)
+    return {"n": n or 0, "last": last, "age_days": age, "ok": ok}
 
 
 def get_historical_returns() -> list:
@@ -216,7 +237,9 @@ def calculate_trust_score(
       - AI 일치도:      20점
       - 손익비:         20점
     """
-    returns = get_historical_returns()
+    info = sample_info()
+    # 표본이 작거나 오래됐으면 과거 성과는 계산·반영하지 않는다(중립 15점, 표시는 '표본 부족')
+    returns = get_historical_returns() if info["ok"] else []
 
     s1 = calc_data_accuracy(briefing_text, market_data)
     s2 = calc_historical_score(returns)
@@ -241,6 +264,7 @@ def calculate_trust_score(
         "profit_factor":  pf,
         "win_rate":       round(wr, 1),
         "sample_count":   len(returns),
+        "sample_info":    info,
     }
 
 
@@ -248,20 +272,31 @@ def format_trust_report(score: dict) -> str:
     """신뢰도 리포트 텍스트"""
     total = score["total"]
     grade = "🟢 우수" if total >= 80 else "🟡 양호" if total >= 60 else "🔴 주의"
+    # ★ 2026-12-02: 표본이 작거나(30건 미만) 오래되면(최근 기록 30일 초과) 성과 지표를 숨긴다.
+    #   (15건·2026-06 기록으로 '승률 33.3% (15건)'이 매일 고정 표시되던 문제)
+    info = score.get("sample_info") or {"ok": True, "n": score.get("sample_count", 0), "last": None}
+    if info.get("ok"):
+        past = f"{score['historical']}/30"
+        perf = (f"─ 성과 지표 (표본 {info['n']}건 · 최근 기록 {info.get('last')}) ─\n"
+                f"  샤프 비율:    {score['sharpe']}\n"
+                f"  최대 낙폭:    {score['mdd']}%\n"
+                f"  프로핏 팩터:  {score['profit_factor']}\n"
+                f"  승률:         {score['win_rate']}% ({score['sample_count']}건)\n")
+    else:
+        past = "표본 부족 (중립 15/30)"
+        perf = (f"─ 성과 지표: 표본 부족 — {info.get('n', 0)}건"
+                + (f", 최근 기록 {str(info.get('last'))[:10]}" if info.get('last') else "")
+                + f" (기준 {MIN_SAMPLE}건 이상·{MAX_SAMPLE_AGE_DAYS}일 이내) ─\n")
 
     return (
         f"\n📐 객관적 신뢰도 점수\n"
         f"{'─' * 22}\n"
         f"종합 점수: {total}/100 {grade}\n"
         f"  수치 정확도:  {score['data_accuracy']}/30\n"
-        f"  과거 성과:    {score['historical']}/30\n"
+        f"  과거 성과:    {past}\n"
         f"  AI 일치도:    {score['ai_consistency']}/20\n"
-        f"  손익비:       {score['risk_reward']}/20\n"
-        f"─ 성과 지표 ─\n"
-        f"  샤프 비율:    {score['sharpe']}\n"
-        f"  최대 낙폭:    {score['mdd']}%\n"
-        f"  프로핏 팩터:  {score['profit_factor']}\n"
-        f"  승률:         {score['win_rate']}% ({score['sample_count']}건)\n"
+        f"  가격 표기:    {score['risk_reward']}/20\n"
+        + perf +
         f"{'─' * 22}"
     )
 

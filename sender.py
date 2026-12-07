@@ -11,12 +11,51 @@ import config
 _BOT_HEADER = "📰 [브리핑봇]\n"   # briefing-bot-server 식별 헤더
 
 
-def send_telegram(message: str) -> bool:
+# ★ 2026-12-02: 발송마다 message_id 를 남긴다 (예전엔 brief 발송 ID가 전혀 없어 수신 검증 불가).
+#   LAST_MESSAGE_IDS: 직전 send_telegram 호출의 조각별 message_id.
+#   performance.db telegram_send_log 에 조각마다 1행 (kind=호출측 구분).
+LAST_MESSAGE_IDS: list = []
+
+import re as _re
+_PLAIN_TAGS = _re.compile(r"</?(b|i|u|code|pre)>")   # parse_mode 없이 보내므로 태그가 그대로 보였다
+
+
+def _log_send(kind, seq, total, ok, message_id, status, length):
+    try:
+        import sqlite3
+        conn = sqlite3.connect(config.DB_PATH)
+        conn.execute("""CREATE TABLE IF NOT EXISTS telegram_send_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, sent_at TEXT, kind TEXT,
+            chunk_seq INTEGER, chunk_total INTEGER, ok INTEGER,
+            message_id INTEGER, http_status INTEGER, length INTEGER)""")
+        conn.execute("INSERT INTO telegram_send_log (sent_at, kind, chunk_seq, chunk_total, ok,"
+                     " message_id, http_status, length) VALUES (?,?,?,?,?,?,?,?)",
+                     (datetime.now(timezone(timedelta(hours=9))).isoformat(timespec="seconds"),
+                      kind, seq, total, (-1 if (ok == -1 and not isinstance(ok, bool)) else int(bool(ok))),
+                      message_id, status, length))   # ok=-1: 스위치로 꺼짐
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        logging.error(f"[발송기록] telegram_send_log 기록 실패: {type(e).__name__}")
+
+
+def send_telegram(message: str, kind: str = "misc") -> bool:
+    LAST_MESSAGE_IDS.clear()
+    # ★ 2026-12-02: 종류별 발송 스위치 (telegram_sends.py). 꺼진 종류는 기록만 남기고 True.
+    try:
+        from telegram_sends import enabled as _tg_enabled
+        _on = _tg_enabled(kind)
+    except Exception:
+        _on = False
+    if not _on:
+        print(f"[발송 꺼짐] kind={kind} ({len(message)}자) — telegram_sends.py")
+        _log_send(kind, 0, 0, -1, None, None, len(message))
+        return True
     url = f"https://api.telegram.org/bot{config.TELEGRAM_TOKEN}/sendMessage"
     # 텔레그램 최대 4096자 제한으로 분할 발송
-    tagged  = _BOT_HEADER + message
+    tagged  = _BOT_HEADER + _PLAIN_TAGS.sub("", message)
     chunks = [tagged[i:i+4000] for i in range(0, len(tagged), 4000)]
-    for chunk in chunks:
+    for n, chunk in enumerate(chunks, 1):
         try:
             res = requests.post(
                 url,
@@ -27,10 +66,19 @@ def send_telegram(message: str) -> bool:
                 timeout=30,
             )
             if res.status_code != 200:
-                print(f"Telegram send failed: {res.text}")
+                print(f"Telegram send failed: status={res.status_code} {res.text[:200]}")
+                _log_send(kind, n, len(chunks), False, None, res.status_code, len(chunk))
                 return False
+            try:
+                mid = res.json().get("result", {}).get("message_id")
+            except Exception:
+                mid = None
+            LAST_MESSAGE_IDS.append(mid)
+            _log_send(kind, n, len(chunks), True, mid, 200, len(chunk))
         except Exception as e:
-            print(f"Telegram send error: {e}")
+            # 예외 문자열에는 요청 URL(토큰 포함)이 들어간다 — 클래스명만 남긴다
+            print(f"Telegram send error: {type(e).__name__}")
+            _log_send(kind, n, len(chunks), False, None, None, len(chunk))
             return False
 
     return True
@@ -82,11 +130,11 @@ def send_email(subject: str, message: str):
         return False
 
 
-def send_all(message: str, subject: str | None = None) -> dict:
+def send_all(message: str, subject: str | None = None, kind: str = "report") -> dict:
     if subject is None:
         subject = f"Investment briefing {datetime.now(timezone(timedelta(hours=9))).strftime('%Y.%m.%d')}"
 
-    tg = send_telegram(message)
+    tg = send_telegram(message, kind=kind)
     em = send_email(subject, message)      # None이면 비활성 (실패 아님)
     return {
         "telegram": tg,

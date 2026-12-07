@@ -168,12 +168,6 @@ def generate_monthly_report() -> str:
 ## 🧠 현재 공포탐욕지수
 {fgi_score} ({fgi_rating})
 
-## 📈 지난달 추천 종목 성과
-{summary}
-
-상세:
-{rec_str}
-
 ## 🔒 시그널 시스템 운영 현황 (사실 데이터 — 임의 추정 금지)
 {signal_status}
 
@@ -233,12 +227,17 @@ def send_monthly_report():
             reason = "; ".join(f"{v['type']}: {v['evidence']}" for v in chk["violations"])
             _log_blocked(today, msg, reason)
             print(f"⛔ 발송 차단 (blocked_role_boundary) — 위반 {len(chk['violations'])}건")
+            try:   # ★ 2026-12-02: 차단 사실을 사용자에게 알림
+                from weekly_report import notify_blocked
+                notify_blocked(f"monthly_{today}", chk["violations"])
+            except Exception as _ne:
+                print(f"차단 알림 실패: {type(_ne).__name__}")
             for v in chk["violations"]:
                 print(f"   · {v['type']}: {v['evidence']}")
             return {"status": "blocked_role_boundary", "violations": chk["violations"]}
 
         msg = ensure_disclaimer(msg)                      # 면책 문구 (§8)
-        result = send_all(msg, subject=f"📅 {today} 월간 리포트")
+        result = send_all(msg, subject=f"📅 {today} 월간 리포트", kind="monthly")
         print(f"텔레그램: {'✅' if result['telegram'] else '❌'}")
         print(f"이메일:   {result.get('email_status', '?')}")
         return {"status": "sent", **result}

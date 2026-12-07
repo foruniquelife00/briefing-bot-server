@@ -35,8 +35,27 @@ def _guard_or_block(msg: str, tag: str):
         print(f"⛔ 발송 차단 (blocked_role_boundary) — 위반 {len(chk['violations'])}건")
         for v in chk["violations"]:
             print(f"   · {v['type']}: {v['evidence']}")
+        notify_blocked(tag, chk["violations"])
         return None
     return ensure_disclaimer(msg)
+
+
+def notify_blocked(tag: str, violations: list) -> bool:
+    """★ 2026-12-02: 리포트가 역할경계 검사로 차단되면 사용자에게 짧게 알린다
+    (11/24 주간·12/2 월간이 조용히 미발송됐다)."""
+    try:
+        from sender import send_telegram
+        types = ", ".join(sorted({v.get("type", "?") for v in violations})) or "?"
+        ev = (violations[0].get("evidence", "") if violations else "")[:60]
+        return bool(send_telegram(
+            f"⛔ 리포트 발송 차단: {tag}\n"
+            f"사유: 역할 경계 검사 위반({types})\n"
+            f"예: {ev}\n"
+            "매매 조언으로 읽힐 수 있는 문장이 있어 이번 리포트는 보내지 않았습니다.",
+            kind="report_blocked"))
+    except Exception as e:
+        print(f"차단 알림 발송 실패: {type(e).__name__}")
+        return False
 
 
 def _log_blocked(tag: str, original: str, reason: str):
@@ -134,9 +153,6 @@ def generate_weekly_briefing() -> str:
 ## 📅 이번 주 경제 캘린더
 {calendar_str}
 
-## 📈 추천 종목 최근 성과
-{performance}
-
 ## 작성 규칙
 - 개별 종목 추천/목표가/포트폴리오 종목 배분 금지 (종목명은 배경 설명용만)
 - 종목 추천이 필요하면 "시그널봇의 수급 관심목록 참고" 안내로 대체
@@ -192,7 +208,7 @@ def send_weekly_report():
             gate = gate + "\n\n" + "─" * 22 + "\n" + _DS.metrics_report(7)
         except Exception as _me:
             print(f"발송지표 첨부 실패(무영향): {_me}")
-        result = send_all(gate, subject=f"📰 주간 뉴스레터 {today}")
+        result = send_all(gate, subject=f"📰 주간 뉴스레터 {today}", kind="weekly")
         print(f"텔레그램: {'✅' if result['telegram'] else '❌'}")
         print(f"이메일:   {result.get('email_status', '?')}")
         return {"status": "sent", **result}
@@ -301,9 +317,6 @@ def generate_friday_briefing() -> str:
 ## 📅 다음 주 경제 캘린더
 {calendar_str}
 
-## 📈 이번 주 추천 종목 성과
-{performance}
-
 ## 작성 규칙
 - 개별 종목 추천/목표가 금지 (종목명은 시장 배경 설명용만)
 - 지수 시나리오·섹터 흐름은 OK, 개별 종목 매수 판단은 시그널봇 역할
@@ -358,7 +371,7 @@ def send_friday_report():
         gate  = _guard_or_block(msg, f"friday_{today}")
         if gate is None:
             return {"status": "blocked_role_boundary"}
-        result = send_all(gate, subject=f"📊 주간 결산 & 다음 주 전망 {today}")
+        result = send_all(gate, subject=f"📊 주간 결산 & 다음 주 전망 {today}", kind="friday")
         print(f"텔레그램: {'✅' if result['telegram'] else '❌'}")
         print(f"이메일:   {result.get('email_status', '?')}")
         return {"status": "sent", **result}

@@ -20,6 +20,10 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(message)s",
 )
 
+# ★ 2026-12-02: 로그·stdout 토큰 마스킹 (getUpdates 예외 URL로 토큰 150줄 노출)
+import log_redact
+log_redact.install()
+
 BASE_URL = f"https://api.telegram.org/bot{config.TELEGRAM_TOKEN}"
 
 HELP_MSG = """안녕하세요! 투자 브리핑 봇입니다 📊
@@ -49,7 +53,7 @@ def get_updates(offset=None):
         )
         return res.json().get("result", [])
     except Exception as e:
-        logging.error(f"getUpdates 오류: {e}")
+        logging.error(f"getUpdates 오류: {log_redact.safe_exc(e)}")
         return []
 
 
@@ -78,7 +82,7 @@ def send_message(chat_id: int, text: str) -> bool:
                               f"status={res.status_code} body={res.text[:200]}")
                 return False
         except Exception as e:
-            logging.error(f"sendMessage 오류 chat_id={chat_id}: {e}")
+            logging.error(f"sendMessage 오류 chat_id={chat_id}: {log_redact.safe_exc(e)}")
             return False
     return True
 
@@ -188,8 +192,96 @@ def handle_message(chat_id: int, text: str):
 
 # ── 스케줄러 ──────────────────────────────────────
 
+# ★ 2026-12-02 사용자 결정 — 텔레그램은 '증권사 앱보다 나은 것'만:
+#   평일 06:50 아침 메시지 A(결정적, 15줄 이내) 1건 + 문제 있을 때만 장애 알림.
+#   휴장일엔 아무것도 보내지 않고, 달력 확인 불가일엔 한 줄 알림(시그널봇과 같은 표식 파일로 하루 1회).
+#   기존 LLM 브리핑은 평가(17:50 복기)용으로 생성·저장만 하고 보내지 않는다.
+CAL_NOTICE_MARKER = Path("/root/stock-signal/logs/calendar_unknown_notice.txt")
+
+
+def _calendar_unknown_notice_once(day: str) -> bool:
+    """달력 확인 불가 공지 — 시그널봇과 표식 파일을 공유해 두 봇 합쳐 하루 1회."""
+    try:
+        if CAL_NOTICE_MARKER.exists() and day in CAL_NOTICE_MARKER.read_text().split():
+            return True   # 이미 (어느 봇이든) 알렸다
+        from sender import send_telegram
+        ok = bool(send_telegram(f"⚠️ {day} 거래일 확인 불가로 오늘 아침 브리핑·시그널 생략\n"
+                                "거래소 달력에서 오늘 장 운영시간이 확정되지 않았습니다.",
+                                kind="failure"))
+        if ok:
+            with open(CAL_NOTICE_MARKER, "a") as f:
+                f.write(day + "\n")
+        return ok
+    except Exception as e:
+        logging.error(f"[달력] 확인불가 공지 실패: {type(e).__name__}")
+        return False
+
+
 def run_briefing():
+    import delivery_status as DS
+    from market_calendar import session, now_kst
+    day = now_kst().date().isoformat()
+    status = session(day).get("status")
+    if status == "CLOSED":
+        logging.info(f"휴장일({day}) — 아침 메시지 없음")
+        print("[브리핑] 휴장일 — 발송 없음", flush=True)
+        DS.record(kind="daily", final_delivery_status="skipped_market_closed",
+                  detail="market closed — no message (telegram_sends: nontrading off)")
+        return
+    if status != "OPEN_SESSION":
+        notified = _calendar_unknown_notice_once(day)
+        print(f"[브리핑] 달력 확인 불가 — 한 줄 알림 {'완료' if notified else '실패'}", flush=True)
+        DS.record(kind="daily", final_delivery_status="skipped_calendar_unknown",
+                  notified=int(notified), detail="calendar unknown — one-line notice")
+        return
+
+    logging.info("브리핑 시작")
+    print("[브리핑] 시작", flush=True)
+    try:
+        from morning_brief import build_morning_brief
+        from sender import send_telegram, LAST_MESSAGE_IDS
+        msg = build_morning_brief()
+        ok = bool(send_telegram(msg, kind="daily"))
+        mid = LAST_MESSAGE_IDS[0] if LAST_MESSAGE_IDS else None
+        print(f"[브리핑] 아침 메시지 A 텔레그램={'성공' if ok else '실패'} message_id={mid}", flush=True)
+        # 기록 실패가 '생성 실패' 알림으로 번지지 않게 분리 (2026-12-03: 읽기전용 DB에서 A 발송 후 오탐 알림)
+        try:
+            DS.record(kind="daily", generated_ok=1, send_attempted=1, telegram_ok=int(ok),
+                      telegram_message_id=mid,
+                      final_delivery_status=DS.SENT_FULL if ok else DS.FAILED_DELIVERY,
+                      detail="morning_brief_A")
+        except Exception as rec_e:
+            logging.error(f"[발송기록] briefing_delivery_log 기록 실패: {type(rec_e).__name__} (message_id={mid})")
+    except Exception as e:
+        logging.error(f"아침 메시지 A 오류: {type(e).__name__}: {str(e)[:120]}", exc_info=True)
+        notified = 0
+        try:
+            from sender import send_telegram
+            notified = int(bool(send_telegram(
+                f"⚠️ {day} 아침 브리핑 생성 실패 ({type(e).__name__}) — 서버 로그 확인 필요",
+                kind="failure")))
+        except Exception:
+            pass
+        DS.record(kind="daily", generated_ok=0, final_delivery_status=DS.FAILED_GEN,
+                  notified=notified, detail=f"morning_brief_A: {type(e).__name__}")
+
+    # 평가(17:50 복기)용 LLM 브리핑 — 생성·저장만, 발송하지 않는다.
+    try:
+        from collector import get_market_data
+        from analyzer import analyze_and_save
+        analyze_and_save(get_market_data())
+        print("[브리핑] 평가용 LLM 브리핑 저장 완료(미발송)", flush=True)
+    except Exception as e:
+        logging.error(f"평가용 LLM 브리핑 생성 실패(발송 무관): {type(e).__name__}")
+
+
+def _run_llm_briefing_legacy():
+    """(2026-12-02 이전 발송 경로 — 보관용, 호출하지 않음)"""
     # KST 기준 요일 판단 (UTC 기준이면 KST 월요일=UTC 일요일로 오판 → 월요일 누락)
+    from market_calendar import is_session
+    if not is_session():
+        from nontrading_brief import run_nontrading_brief
+        return run_nontrading_brief()
     weekday = datetime.now(timezone(timedelta(hours=9))).weekday()
     if weekday >= 5:
         logging.info("주말 — 브리핑 건너뜀")
@@ -256,7 +348,14 @@ def run_briefing():
                 logging.error(f"[역할경계] 제거 알림 발송 실패: {_ne}")
 
         # ── 발송 + 결과 기록 (§3) ──
-        tg_ok   = send_telegram(msg)
+        from market_notice import build_market_notice
+        msg = build_market_notice() + '\n\n' + msg
+        tg_ok   = send_telegram(msg, kind="daily")
+        try:
+            from sender import LAST_MESSAGE_IDS as _mids
+            _rec["telegram_message_id"] = _mids[0] if _mids else None   # ★ 2026-12-02
+        except Exception:
+            pass
         subject = f"📊 투자 브리핑 | {dt.now().strftime('%Y-%m-%d (%a)')}"
         em_ok   = send_email(subject, msg)
         # 이메일은 None=비활성 / False=실패 / True=성공 (2026-08-13 중단 결정)
@@ -287,9 +386,32 @@ def run_briefing():
         except Exception:
             pass
 
+def _send_on(kind: str) -> bool:
+    """telegram_sends.py 스위치. 꺼진 보고서는 LLM 생성 자체를 건너뛴다(비용·노이즈)."""
+    try:
+        from telegram_sends import enabled
+        return enabled(kind)
+    except Exception:
+        return False
+
+
+def run_weekly_note():
+    """★ 2026-12-02: 토 08:00 KST 전략 검증 진행 노트 C (주간·금요일·월간 리포트 대체)."""
+    try:
+        from weekly_note import build_weekly_note
+        from sender import send_telegram
+        msg = build_weekly_note(briefing_db=config.DB_PATH)
+        ok = send_telegram(msg, kind="weekly_note")
+        logging.info(f"[주간노트] 텔레그램={'성공' if ok else '실패'}")
+    except Exception as e:
+        logging.error(f"[주간노트] 오류: {type(e).__name__}")
+
+
 def run_monthly_if_first():
-    from datetime import datetime, timezone
-    if datetime.now(timezone.utc).day == 1:
+    # ★ 2026-12-02: UTC 1일 판정이라 실제로는 매월 2일 06:50 KST에 돌았다 → KST 1일로 판정
+    if not _send_on("monthly"):
+        return
+    if datetime.now(timezone(timedelta(hours=9))).day == 1:
         try:
             from monthly_report import send_monthly_report
             send_monthly_report()
@@ -297,6 +419,8 @@ def run_monthly_if_first():
             logging.error(f"월간 리포트 오류: {e}")
 
 def run_friday():
+    if not _send_on("friday"):
+        return
     try:
         from weekly_report import send_friday_report
         send_friday_report()
@@ -304,6 +428,8 @@ def run_friday():
         logging.error(f"금요일 리포트 오류: {e}")
 
 def run_weekly():
+    if not _send_on("weekly"):
+        return
     try:
         from weekly_report import send_weekly_report
         send_weekly_report()
@@ -311,6 +437,8 @@ def run_weekly():
         logging.error(f"주간 뉴스레터 오류: {e}")
 
 def run_alert():
+    if not _send_on("alert"):   # ★ 2026-12-02: 급등락 알림 꺼짐 — 시세 조회도 생략
+        return
     try:
         from alert import check_alerts
         check_alerts()
@@ -328,6 +456,9 @@ def run_event_detection():
 
 def run_briefing_review():
     """KST 17:50 - 아침 브리핑 복기 (DB/로그 기록만, 텔레그램 발송 안 함)"""
+    from market_calendar import block_reason
+    if block_reason():
+        return None
     weekday = datetime.now(timezone(timedelta(hours=9))).weekday()
     if weekday >= 5:
         return
@@ -342,13 +473,9 @@ def run_briefing_review():
 
 
 def is_market_open() -> bool:
-    """한국 장 시간 체크 (KST 09:00~15:30 평일)"""
-    from datetime import datetime, timezone, timedelta
-    kst = datetime.now(timezone(timedelta(hours=9)))
-    if kst.weekday() >= 5:
-        return False
-    h, m = kst.hour, kst.minute
-    return (h == 9) or (10 <= h <= 14) or (h == 15 and m <= 30)
+    from market_calendar import is_open_now
+    return is_open_now()
+
 
 
 def is_daytime() -> bool:
@@ -418,12 +545,15 @@ def run_scheduler():
     # ⚠ 일일 브리핑(06:50)·복기(17:50)는 systemd timer로 이관 (GPT B안, 2026-07-10)
     #   briefing-morning.timer / briefing-review.timer — schedule 좀비 재발(06-26, 07-07~) 대응.
     #   여기 다시 추가하면 timer와 중복 발송됨. 간격·주간·백업 작업만 schedule 유지.
-    schedule.every().monday.at("21:50").do(run_weekly)
+    # ★ 2026-12-02: 06:50 KST 아침 브리핑과 같은 분에 겹치지 않게 22:20 UTC(07:20 KST)로 이동
+    schedule.every().monday.at("22:20").do(run_weekly)
     schedule.every().friday.at("14:00").do(run_friday)
-    schedule.every().day.at("21:50").do(run_monthly_if_first)
+    schedule.every().day.at("22:20").do(run_monthly_if_first)   # KST 매월 1일 07:20
     schedule.every(30).minutes.do(run_alert_if_market_open)
     schedule.every(60).minutes.do(run_event_detection_if_daytime)
     schedule.every().day.at("01:00").do(run_git_backup)
+    # ★ 2026-12-02: 토요일 08:00 KST = 금요일 23:00 UTC — 전략 검증 진행 노트 C
+    schedule.every().friday.at("23:00").do(run_weekly_note)
 
     # ★ 2026-09-04 문구 정정 — 이전 로그는 "KST 07:30 브리핑"이라고 찍었으나
     #   ① 이 상시 서비스는 일간 브리핑을 담당하지 않는다(systemd timer가 담당)
@@ -431,10 +561,11 @@ def run_scheduler():
     #   장애 확인 시 "브리핑이 이 서비스에서 돈다"고 오독하게 만든다.
     #   schedule 라이브러리는 서버 UTC 기준이므로 아래 시각은 UTC(KST 환산 병기).
     _sched = ("스케줄러 시작 [상시 서비스] — "
-              "주간뉴스레터 월21:50UTC(화06:50KST) / "
+              "주간뉴스레터 월22:20UTC(화07:20KST) / "
               "금결산 금14:00UTC(금23:00KST) / "
-              "월간 매일21:50UTC(1일만) / "
-              "급등락 30분마다 / GitHub백업 01:00UTC")
+              "월간 매일22:20UTC(KST 1일 07:20만) / "
+              "급등락 30분마다 / GitHub백업 01:00UTC / 검증노트 금23:00UTC(토08:00KST) "
+              "※ 발송 여부는 telegram_sends.py")
     logging.info(_sched)
     logging.info("※ 일간 브리핑(평일 06:50 KST)·복기(17:50)는 systemd timer 담당 "
                  "— 이 서비스가 아님. 배포 시 timer는 git pull만으로 반영됨.")
@@ -457,6 +588,8 @@ def _validate_config():
 
 
 def main():
+    from calendar_repair import ensure_calendar_repair
+    ensure_calendar_repair(config.DB_PATH, 'briefing')
     _validate_config()
     # 명령어 등록
     commands = [
@@ -527,6 +660,14 @@ if __name__ == "__main__":
             _st = _r["final_delivery_status"]
             if _st in (_DS.SENT_FULL, _DS.SENT_REDACTED):
                 print(f"[브리핑] 성공 — {_st}", flush=True)
+            elif _st == "skipped_market_closed":
+                print("[브리핑] 휴장일 — 발송 없음(정상)", flush=True)
+            elif _st == "skipped_calendar_unknown":
+                if _r["notified"]:
+                    print("[브리핑] 달력 확인 불가 — 한 줄 알림 완료", flush=True)
+                else:
+                    print("[브리핑] 달력 확인 불가 + 알림 실패 (exit 1)", flush=True)
+                    _sys.exit(1)
             elif _st == _DS.BLOCKED:
                 # 차단은 '의도된 동작'이나 발송은 안 됐다.
                 # 알림까지 갔으면 silent failure가 아니므로 exit 0, 아니면 실패로 드러낸다.
