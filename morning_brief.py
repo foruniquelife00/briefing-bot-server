@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timedelta
 
 from market_calendar import KST, latest_completed_session, now_kst, session
@@ -31,19 +32,69 @@ def _history(ticker_factory, code, end_day: str, days: int = 20):
     return close
 
 
+def _fdr_kospi(start: str, end: str):
+    import FinanceDataReader as fdr
+    return fdr.DataReader("KS11", start, end)["Close"]
+
+
+def _valid_closes(closes, kr_day: str):
+    """kr_day(포함)까지 자른 뒤, 마지막 행이 kr_day이고 마지막 두 값이 양수면 그 시계열, 아니면 (None, 사유)."""
+    if closes is None:
+        return None, "응답 없음"
+    closes = closes.dropna()
+    closes = closes[[d.strftime("%Y-%m-%d") <= kr_day for d in closes.index]]
+    if len(closes) < 2:
+        return None, f"행 부족({len(closes)})"
+    last_day = closes.index[-1].strftime("%Y-%m-%d")
+    if last_day != kr_day:
+        return None, f"마지막 행 {last_day} ≠ {kr_day}"
+    if float(closes.iloc[-1]) <= 0 or float(closes.iloc[-2]) <= 0:
+        return None, "0 이하 값"
+    return closes, None
+
+
+def _kospi_closes(ticker_factory, kr_day: str, fallback=None, days: int = 400):
+    """KOSPI 종가 시계열(kr_day까지). 야후 → FDR 순. 둘 다 실패하면 (None, None)과 경고 로그.
+
+    2026-12-10 사고: 06:50에 야후 ^KS11에 전일(12/09) 행이 아직 없어 'KOSPI 데이터 없음'·
+    '위험등급 산출 불가'가 발송됨. 이전 코드는 except: pass 로 사유도 남기지 않았다.
+    """
+    reasons = []
+    try:
+        c, why = _valid_closes(_history(ticker_factory, "^KS11", kr_day, days=days), kr_day)
+    except Exception as e:
+        c, why = None, f"{type(e).__name__}: {e}"
+    if c is not None:
+        return c, "yahoo"
+    reasons.append(f"야후 {why}")
+
+    start = (datetime.fromisoformat(kr_day) - timedelta(days=days)).date().isoformat()
+    end = (datetime.fromisoformat(kr_day) + timedelta(days=1)).date().isoformat()
+    try:
+        c, why = _valid_closes((fallback or _fdr_kospi)(start, end), kr_day)
+    except Exception as e:
+        c, why = None, f"{type(e).__name__}: {e}"
+    if c is not None:
+        logging.warning(f"[아침A] KOSPI 야후 실패 → FDR 사용 ({reasons[0]})")
+        return c, "fdr"
+    reasons.append(f"FDR {why}")
+    logging.error(f"[아침A] KOSPI {kr_day} 종가 확보 실패 — " + " / ".join(reasons))
+    return None, None
+
+
 def _quote(ticker_factory, code, expected: str | None):
     """(종가, 전일대비%) — 마지막 행이 expected 완료 거래일이 아니면 None."""
     try:
         if not expected:
             return None
-        c = _history(ticker_factory, code, expected)
-        if len(c) < 2 or c.index[-1].strftime("%Y-%m-%d") != expected:
+        c, why = _valid_closes(_history(ticker_factory, code, expected), expected)
+        if c is None:
+            logging.warning(f"[아침A] {code} 데이터 없음 — {why}")
             return None
         last, prev = float(c.iloc[-1]), float(c.iloc[-2])
-        if last <= 0 or prev <= 0:
-            return None
         return last, (last / prev - 1) * 100
-    except Exception:
+    except Exception as e:
+        logging.warning(f"[아침A] {code} 조회 실패 — {type(e).__name__}: {e}")
         return None
 
 
@@ -57,7 +108,8 @@ def _fx(ticker_factory):
         if last <= 0 or prev <= 0:
             return None
         return last, (last / prev - 1) * 100, h.index[-1].strftime("%m/%d")
-    except Exception:
+    except Exception as e:
+        logging.warning(f"[아침A] 원/달러 조회 실패 — {type(e).__name__}: {e}")
         return None
 
 
@@ -107,7 +159,7 @@ def _us_events_today(kst_day: str, events_fn=None) -> str | None:
         return None
 
 
-def build_morning_brief(now=None, ticker_factory=None, events_fn=None) -> str:
+def build_morning_brief(now=None, ticker_factory=None, events_fn=None, kospi_fallback=None) -> str:
     now = now or now_kst()
     if ticker_factory is None:
         import yfinance as yf
@@ -132,15 +184,15 @@ def build_morning_brief(now=None, ticker_factory=None, events_fn=None) -> str:
 
     kospi_q, risk = None, None
     if kr_day:
-        try:
-            closes = _history(ticker_factory, "^KS11", kr_day, days=400)
-            if len(closes) >= 2 and closes.index[-1].strftime("%Y-%m-%d") == kr_day:
-                last, prev = float(closes.iloc[-1]), float(closes.iloc[-2])
-                if last > 0 and prev > 0:
-                    kospi_q = (last, (last / prev - 1) * 100)
-                    risk = risk_level(closes)
-        except Exception:
-            pass
+        closes, src = _kospi_closes(ticker_factory, kr_day, kospi_fallback)
+        if closes is not None:
+            last, prev = float(closes.iloc[-1]), float(closes.iloc[-2])
+            kospi_q = (last, (last / prev - 1) * 100)
+            risk = risk_level(closes)
+            if risk is None:
+                logging.warning(f"[아침A] KOSPI 위험등급 표본 부족({len(closes)}행, 출처 {src})")
+    else:
+        logging.warning("[아침A] KOSPI 직전 완료 거래일 확인 실패(달력)")
 
     us_label = f"{us_day[5:].replace('-', '/')}" if us_day else "날짜 확인 불가"
     kr_label = f"{kr_day[5:].replace('-', '/')}" if kr_day else "날짜 확인 불가"
